@@ -78,18 +78,20 @@ Validation runs at two moments with two different meanings. Input validation hap
 
 ## Return values
 
-Your handler returns a plain value and FastMCP converts it to MCP content. This is the magic conversion: you write `return a + b`, not `return { content: [{ type: 'text', text: String(a + b) }] }`. The conversion is driven by the runtime type of what you return.
+Your handler returns a plain value and FastMCP converts it to MCP content. This is the magic conversion: you write `return a + b`, not `return { content: [{ type: 'text', text: String(a + b) }] }`. Without an output schema, the conversion depends on the type of value you return.
 
 | Returned value | Conversion |
 |---|---|
 | `string` | Text content block |
 | `number`, `boolean` | Stringified text content block |
-| `undefined` / `void` | Empty result |
+| `undefined` / `void` / `null` | Empty result |
 | Plain object | JSON text content block plus `structuredContent` |
-| Array | JSON text content block (no `structuredContent` — the MCP spec requires it to be an object) |
+| Array | JSON text content block |
 | `Image(buffer, mimeType)` | Image content block |
 | `File(buffer, name, mimeType)` | Binary blob content block |
 | `ToolResult(...)` | Passed through as-is |
+
+When you declare `output` or `outputSchema`, FastMCP also sends the returned JSON value in `structuredContent` so clients can validate it after `listTools()`. For example, a tool with `output: z.number()` that returns `7` sends the text `7` on both protocols. Modern clients receive `7` in `structuredContent`. Legacy clients receive `{ result: 7 }` to match the object schema the SDK advertises. Return the number directly and let the SDK handle the wrapper.
 
 Raw bytes are the one case the conversion can't guess: a `Buffer` or `Uint8Array` carries no MIME type, so you wrap it in `Image` or `File` to declare what it is. Returning an image is then a single line.
 
