@@ -139,25 +139,28 @@ export class MultiServerClient implements IClient {
     if (entries.length === 0) throw new Error('mcpServers config is empty')
 
     const connected: Array<[string, SdkClient]> = []
+    const clients: SdkClient[] = []
+    const attempts = entries.map(async ([name, entry]) => {
+      const sdk = this._buildSdkClient()
+      clients.push(sdk)
+      this._registerHandlers(sdk)
+      const { transport, beforeConnect } = await resolveEntryTransport(
+        entry as McpServerValue,
+        undefined,
+        { versionNegotiation: this._versionNegotiation },
+      )
+      if (beforeConnect) await beforeConnect()
+      await sdk.connect(transport)
+      connected.push([name, sdk])
+    })
 
     try {
-      await Promise.all(
-        entries.map(async ([name, entry]) => {
-          const sdk = this._buildSdkClient()
-          this._registerHandlers(sdk)
-          const { transport, beforeConnect } = await resolveEntryTransport(
-            entry as McpServerValue,
-            undefined,
-            { versionNegotiation: this._versionNegotiation },
-          )
-          if (beforeConnect) await beforeConnect()
-          await sdk.connect(transport)
-          connected.push([name, sdk])
-        }),
-      )
+      await Promise.all(attempts)
     } catch (err) {
-      // Roll back any connections that succeeded before the failure.
-      await Promise.allSettled(connected.map(([, sdk]) => sdk.close()))
+      // A pending connect can still open a transport after a sibling fails.
+      // Drain the attempts before closing them, preserving the first error.
+      await Promise.allSettled(attempts)
+      await Promise.allSettled(clients.map((sdk) => sdk.close()))
       throw err
     }
 
