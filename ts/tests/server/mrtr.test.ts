@@ -1,4 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest'
+import { z } from 'zod'
+import { connectEra, ERA_COMBOS } from '../helpers/eras.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { Client } from '@modelcontextprotocol/client'
 import { FastMCP, inputRequired, acceptedContent } from 'fastmcp-ts/server'
@@ -254,5 +256,63 @@ describe('Server — requestState (FastMCPOptions.requestState / ctx.mintRequest
     const body = await res.json()
     expect(body.error.code).toBe(-32602)
     expect(body.error.message).toBe('Invalid or expired requestState')
+  })
+})
+
+function registerSelectionTools(mcp: FastMCP): void {
+  function select(args: Record<string, unknown>) {
+    const accepted = acceptedContent<{ confirm: boolean }>(mcp.getContext().inputResponses, 'confirm')
+    if (accepted?.confirm) return { selected: args.invalid ? 'yes' : true }
+    return inputRequired({
+      inputRequests: {
+        confirm: inputRequired.elicit({
+          message: 'Select?',
+          requestedSchema: { type: 'object', properties: { confirm: { type: 'boolean' } } },
+        }),
+      },
+    })
+  }
+
+  mcp.tool({ name: 'plain', description: 'Select' }, select)
+  mcp.tool({ name: 'checked', description: 'Select', output: z.object({ selected: z.boolean() }) }, select)
+}
+
+describe.each(ERA_COMBOS.filter((combo) => combo.transport === 'http'))('MRTR output [$name]', (combo) => {
+  it('asks once with or without an output schema and validates the completed result', async () => {
+    const mcp = new FastMCP({ name: 'selection' })
+    registerSelectionTools(mcp)
+    const child = new FastMCP({ name: 'child' })
+    registerSelectionTools(child)
+    mcp.mount(child, 'child')
+    const { client, close } = await connectEra(mcp, combo, {
+      capabilities: { elicitation: { form: {} } },
+    })
+    let asks = 0
+    client.setRequestHandler('elicitation/create', async () => {
+      asks++
+      return { action: 'accept' as const, content: { confirm: true } }
+    })
+    try {
+      for (const name of ['plain', 'checked', 'child_checked']) {
+        asks = 0
+        const result = await client.callTool({ name, arguments: {} })
+        expect(asks, name).toBe(1)
+        expect(result.isError).toBeFalsy()
+        expect(result.structuredContent).toEqual({ selected: true })
+      }
+
+      for (const name of ['checked', 'child_checked']) {
+        asks = 0
+        const invalid = await client.callTool({ name, arguments: { invalid: true } })
+        expect(asks, name).toBe(1)
+        expect(invalid.isError).toBe(true)
+        expect(invalid.content).toMatchObject([
+          { type: 'text', text: expect.stringContaining('Validation failed') },
+        ])
+      }
+    } finally {
+      await close()
+      await child.close()
+    }
   })
 })
