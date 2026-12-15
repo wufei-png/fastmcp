@@ -1,3 +1,6 @@
+import { EventEmitter, once } from 'node:events'
+import { createServer, request, type ClientRequest } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, it, expect, vi } from 'vitest'
 import { z } from 'zod/v4'
 import { FastMCP, ToolResult } from 'fastmcp-ts/server'
@@ -138,6 +141,79 @@ describe('Client — Multi-server', () => {
     it('throws when mcpServers config is empty', async () => {
       const client = new MultiServerClient({ mcpServers: {} })
       await expect(client.connect()).rejects.toThrow('empty')
+    })
+
+    it.each(['failure first', 'success first'])('rolls back HTTP streams and can retry (%s)', async (order) => {
+      const host = '127.0.0.1'
+      const app = makeServerA()
+      await app.run({ transport: 'http', host, port: 0 })
+      const { port, path } = app.address!
+      const events = new EventEmitter()
+      const started = once(events, 'initialize')
+      const opened = once(events, 'stream')
+      const failed = once(events, 'failure')
+      let retry = false
+      let initialized = false
+      const streams = new Set<ClientRequest>()
+
+      const proxy = createServer(async (req, res) => {
+        if (!retry && req.url === '/bad') {
+          await (order === 'failure first' ? started : opened)
+          res.writeHead(503).end('backend offline', () => events.emit('failure'))
+          return
+        }
+        if (!retry && req.method === 'POST' && !req.headers['mcp-session-id']) {
+          events.emit('initialize')
+          // Release on the response itself: connect() may wait for rollback.
+          if (order === 'failure first') await failed
+        }
+        const upstream = request({ host, port, path, method: req.method, headers: req.headers }, (response) => {
+          if (req.method === 'POST' && response.statusCode === 202) initialized = true
+          if (req.method === 'GET' && response.statusCode === 200) {
+            streams.add(upstream)
+            upstream.on('close', () => streams.delete(upstream))
+            events.emit('stream')
+          }
+          res.writeHead(response.statusCode!, response.headers)
+          response.pipe(res)
+        })
+        upstream.on('error', (error) => res.destroy(error))
+        res.on('close', () => upstream.destroy())
+        req.pipe(upstream)
+      })
+      proxy.listen(0, host)
+      await once(proxy, 'listening')
+      const url = `http://${host}:${(proxy.address() as AddressInfo).port}`
+      const client = new MultiServerClient(
+        { mcpServers: { good: { url }, bad: { url: url + '/bad' } } },
+        { versionNegotiation: { mode: 'legacy' } },
+      )
+      try {
+        await expect(client.connect()).rejects.toThrow('backend offline')
+        expect(client.isConnected()).toBe(false)
+        expect(client.getProtocolEra('good')).toBeUndefined()
+        expect(initialized).toBe(true)
+        // Rollback must finish without help from public close() or fixture teardown.
+        await vi.waitFor(() => expect(streams.size).toBe(0))
+        await client.close()
+        expect(streams.size).toBe(0)
+
+        retry = true
+        await client.connect()
+        expect(client.isConnected()).toBe(true)
+        expect(client.getProtocolEra('good')).toBe('legacy')
+        expect(client.getProtocolEra('bad')).toBe('legacy')
+        await vi.waitFor(() => expect(streams.size).toBe(2))
+        await client.close()
+        await client.close()
+        expect(client.isConnected()).toBe(false)
+        await vi.waitFor(() => expect(streams.size).toBe(0))
+      } finally {
+        await client.close()
+        proxy.close()
+        proxy.closeAllConnections()
+        await app.close()
+      }
     })
 
     it('rolls back and throws when any server fails to connect', async () => {
