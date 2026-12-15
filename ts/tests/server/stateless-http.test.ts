@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { FastMCP, inputRequired, acceptedContent } from 'fastmcp-ts/server'
+import { z } from 'zod'
 import { stdioPipePair } from '../helpers/stdio'
 
 afterEach(() => {
@@ -583,7 +584,7 @@ describe('stateless requestState-only pattern', () => {
  *  mounted child, so the tool lives on the child and `getContext()`/`inputResponses` inside the
  *  handler still resolve correctly via the shared AsyncLocalStorage-backed context. */
 function registerAskConfirmation(mcp: FastMCP): void {
-  mcp.tool({ name: 'ask', description: 'ask via inputRequired({ inputRequests })' }, async () => {
+  mcp.tool({ name: 'ask', description: 'Confirm', output: z.object({ confirmed: z.boolean() }) }, async () => {
     const ctx = mcp.getContext()
     const accepted = acceptedContent<{ confirm: boolean }>(ctx.inputResponses, 'confirm')
     if (!accepted?.confirm) {
@@ -596,7 +597,7 @@ function registerAskConfirmation(mcp: FastMCP): void {
         },
       })
     }
-    return 'done'
+    return { confirmed: true }
   })
 }
 
